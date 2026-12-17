@@ -6,34 +6,60 @@ const app = express();
 app.use(cors());
 
 app.get('/', (req, res) => {
-  res.send('Lumina Stock Video Server is Running!');
+  res.send('Lumina Video Downloader Server is Running!');
 });
 
 app.get('/api/download', (req, res) => {
-  const { url, format, quality } = req.query;
+  const { url, format = 'mp4', quality = '720' } = req.query;
   if (!url) return res.status(400).send('URL is required');
 
-  const isAudio = format === 'mp3';
+  const isAudio = format === 'mp3' || quality === 'audio';
   const ext = isAudio ? 'mp3' : 'mp4';
-  res.setHeader('Content-Disposition', `attachment; filename="LuminaStock_${Date.now()}.${ext}"`);
-  res.setHeader('Content-Type', isAudio ? 'audio/mpeg' : 'video/mp4');
+  const filename = `LuminaStock_${Date.now()}.${ext}`;
 
-  let args = [];
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--extractor-args', 'youtube:player_client=android,web',
+    '-o', '-'
+  ];
+
   if (isAudio) {
-    args = ['-x', '--audio-format', 'mp3', '-o', '-', url];
+    args.push('-f', 'bestaudio', '--extract-audio', '--audio-format', 'mp3');
   } else {
-    const q = quality || '720';
-    args = ['-f', `best[height<=${q}][ext=mp4]/best[ext=mp4]/best`, '-o', '-', url];
+    args.push('-f', `best[height<=${quality}][ext=mp4]/best[ext=mp4]/best`);
   }
 
-  const ytdlp = spawn('yt-dlp', args);
-  ytdlp.stdout.pipe(res);
+  args.push(url);
 
-  ytdlp.stderr.on('data', (data) => console.error(`stderr: ${data}`));
-  ytdlp.on('close', (code) => {
-    if (code !== 0 && !res.headersSent) {
-      res.status(500).send('Download failed');
+  const yt = spawn('yt-dlp', args);
+  let headersSent = false;
+  let errorOutput = '';
+
+  yt.stdout.on('data', (chunk) => {
+    if (!headersSent) {
+      headersSent = true;
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Type', isAudio ? 'audio/mpeg' : 'video/mp4');
     }
+    res.write(chunk);
+  });
+
+  yt.stderr.on('data', (data) => {
+    errorOutput += data.toString();
+    console.error(`yt-dlp stderr: ${data}`);
+  });
+
+  yt.on('close', (code) => {
+    if (headersSent) {
+      res.end();
+    } else {
+      res.status(500).send(`Download failed: ${errorOutput || 'No data received from server.'}`);
+    }
+  });
+
+  req.on('close', () => {
+    if (!yt.killed) yt.kill();
   });
 });
 
