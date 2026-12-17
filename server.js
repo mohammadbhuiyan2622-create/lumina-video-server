@@ -27,7 +27,9 @@ app.get('/api/download', (req, res) => {
   ];
 
   // যদি সার্ভারে cookies.txt ফাইল থাকে, তবে সেটি স্বয়ংক্রিয়ভাবে ব্যবহার করবে (বট-চেক এড়াতে)
-  const cookiesPath = path.join(__dirname, 'cookies.txt');
+  const secretCookiesPath = '/etc/secrets/cookies.txt';
+  const localCookiesPath = path.join(__dirname, 'cookies.txt');
+  const cookiesPath = fs.existsSync(secretCookiesPath) ? secretCookiesPath : localCookiesPath;
   if (fs.existsSync(cookiesPath)) {
     args.push('--cookies', cookiesPath);
   }
