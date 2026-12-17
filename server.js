@@ -22,7 +22,7 @@ app.get('/api/download', async (req, res) => {
     return res.status(400).send('URL is required');
   }
 
-  // Only allow YouTube URLs
+  // Validate YouTube URL
   let videoUrl;
 
   try {
@@ -49,14 +49,16 @@ app.get('/api/download', async (req, res) => {
   }
 
   const allowedQualities = ['360', '480', '720', '1080'];
+
   const selectedQuality = allowedQualities.includes(String(quality))
     ? String(quality)
     : '720';
 
-  // Create a unique writable folder for every request
   let tempDir;
+  let yt;
 
   try {
+    // Create unique temporary directory
     tempDir = await fs.promises.mkdtemp(
       path.join(os.tmpdir(), 'lumina-')
     );
@@ -70,21 +72,27 @@ app.get('/api/download', async (req, res) => {
       '--no-progress',
       '--no-part',
       '--no-cache-dir',
+
+      // YouTube JavaScript challenge support
+      '--js-runtimes', 'deno',
+      '--remote-components', 'ejs:github',
+
       '-P', tempDir,
       '-o', '%(id)s.%(ext)s'
     ];
 
-    // Copy Render Secret File to a writable location
+    // Copy Render Secret Cookie File
     if (fs.existsSync(cookieSource)) {
       await fs.promises.copyFile(cookieSource, cookiePath);
 
       args.push('--cookies', cookiePath);
 
-      console.log('Temporary cookie file created');
+      console.log('Cookie file loaded successfully');
     } else {
-      console.log('No cookie file found; using public access');
+      console.log('Cookie file not found; using public access');
     }
 
+    // Select video or audio format
     if (isAudio) {
       args.push(
         '-f', 'bestaudio/best',
@@ -101,32 +109,35 @@ app.get('/api/download', async (req, res) => {
 
     args.push('--', videoUrl.href);
 
-    console.log('Starting yt-dlp download');
+    console.log('Starting Lumina download...');
 
-    const yt = spawn('yt-dlp', args, {
+    // Start yt-dlp
+    yt = spawn('yt-dlp', args, {
       stdio: ['ignore', 'ignore', 'pipe']
     });
 
     let errorOutput = '';
 
     yt.stderr.on('data', (data) => {
-      errorOutput += data.toString();
+      const message = data.toString();
 
-      // Keep only the latest error information
+      errorOutput += message;
+
       if (errorOutput.length > 12000) {
         errorOutput = errorOutput.slice(-12000);
       }
 
-      console.error(data.toString());
+      console.error('yt-dlp:', message);
     });
 
-    // Stop processing if the client disconnects
+    // Handle client disconnect
     res.on('close', () => {
-      if (!res.writableEnded && !yt.killed) {
+      if (!res.writableEnded && yt && !yt.killed) {
         yt.kill('SIGTERM');
       }
     });
 
+    // Wait for yt-dlp to finish
     const exitCode = await new Promise((resolve, reject) => {
       yt.on('error', reject);
       yt.on('close', resolve);
@@ -145,7 +156,7 @@ app.get('/api/download', async (req, res) => {
       return;
     }
 
-    // Find the completed output file
+    // Find downloaded file
     const files = await fs.promises.readdir(tempDir);
 
     const extensions = isAudio
@@ -164,16 +175,15 @@ app.get('/api/download', async (req, res) => {
 
     const actualExt = path.extname(outputFile);
 
-    const filename =
-      `LuminaStock_${Date.now()}${actualExt}`;
+    const filename = `LuminaStock_${Date.now()}${actualExt}`;
 
     console.log('Download completed:', filename);
 
-    // Send completed file to the user
+    // Send file to user
     await new Promise((resolve) => {
       res.download(outputFile, filename, (err) => {
         if (err) {
-          console.error('Response download error:', err);
+          console.error('File delivery error:', err);
 
           if (!res.headersSent && !res.destroyed) {
             res.status(500).send('File delivery failed');
@@ -192,8 +202,13 @@ app.get('/api/download', async (req, res) => {
         'Server error: ' + err.message
       );
     }
+
   } finally {
-    // Clean up temporary files after delivery
+    // Clean temporary files
+    if (yt && !yt.killed && yt.exitCode === null) {
+      yt.kill('SIGTERM');
+    }
+
     if (tempDir) {
       try {
         await fs.promises.rm(tempDir, {
@@ -201,7 +216,8 @@ app.get('/api/download', async (req, res) => {
           force: true
         });
 
-        console.log('Temporary files cleaned');
+        console.log('Temporary files cleaned successfully');
+
       } catch (cleanupError) {
         console.error('Cleanup error:', cleanupError);
       }
