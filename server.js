@@ -22,22 +22,31 @@ app.get('/api/download', (req, res) => {
   const args = [
     '--no-playlist',
     '--no-warnings',
-    '--extractor-args', 'youtube:player_client=ios,android,mweb',
+    '--extractor-args', 'youtube:player_client=ios,android,mweb,web',
     '-o', '-'
   ];
 
-  // যদি সার্ভারে cookies.txt ফাইল থাকে, তবে সেটি স্বয়ংক্রিয়ভাবে ব্যবহার করবে (বট-চেক এড়াতে)
+  // Read-only /etc/secrets/cookies.txt এরর এড়াতে ফাইলটি /tmp/cookies.txt-এ কপি করে ব্যবহার করা হচ্ছে
   const secretCookiesPath = '/etc/secrets/cookies.txt';
   const localCookiesPath = path.join(__dirname, 'cookies.txt');
-  const cookiesPath = fs.existsSync(secretCookiesPath) ? secretCookiesPath : localCookiesPath;
-  if (fs.existsSync(cookiesPath)) {
-    args.push('--cookies', cookiesPath);
+  const tmpCookiesPath = '/tmp/cookies.txt';
+
+  try {
+    if (fs.existsSync(secretCookiesPath)) {
+      fs.copyFileSync(secretCookiesPath, tmpCookiesPath);
+      args.push('--cookies', tmpCookiesPath);
+    } else if (fs.existsSync(localCookiesPath)) {
+      fs.copyFileSync(localCookiesPath, tmpCookiesPath);
+      args.push('--cookies', tmpCookiesPath);
+    }
+  } catch (err) {
+    console.error('Cookie copy error:', err);
   }
 
   if (isAudio) {
-    args.push('-f', 'bestaudio', '--extract-audio', '--audio-format', 'mp3');
+    args.push('-f', 'bestaudio/best', '--extract-audio', '--audio-format', 'mp3');
   } else {
-    args.push('-f', `best[height<=${quality}][ext=mp4]/best[ext=mp4]/best`);
+    args.push('-f', `best[height<=${quality}][ext=mp4]/best[height<=${quality}]/best[ext=mp4]/best`);
   }
 
   args.push(url);
