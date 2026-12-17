@@ -22,7 +22,6 @@ app.get('/api/download', (req, res) => {
   const args = [
     '--no-playlist',
     '--no-warnings',
-    '--extractor-args', 'youtube:player_client=ios,android,mweb,web',
     '-o', '-'
   ];
 
