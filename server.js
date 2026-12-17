@@ -1,5 +1,7 @@
 const express = require('express');
 const cors = require('cors');
+const fs = require('fs');
+const path = require('path');
 const { spawn } = require('child_process');
 
 const app = express();
@@ -20,9 +22,15 @@ app.get('/api/download', (req, res) => {
   const args = [
     '--no-playlist',
     '--no-warnings',
-    '--extractor-args', 'youtube:player_client=android,web',
+    '--extractor-args', 'youtube:player_client=ios,android,mweb',
     '-o', '-'
   ];
+
+  // যদি সার্ভারে cookies.txt ফাইল থাকে, তবে সেটি স্বয়ংক্রিয়ভাবে ব্যবহার করবে (বট-চেক এড়াতে)
+  const cookiesPath = path.join(__dirname, 'cookies.txt');
+  if (fs.existsSync(cookiesPath)) {
+    args.push('--cookies', cookiesPath);
+  }
 
   if (isAudio) {
     args.push('-f', 'bestaudio', '--extract-audio', '--audio-format', 'mp3');
