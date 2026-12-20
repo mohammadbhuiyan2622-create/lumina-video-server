@@ -18,11 +18,9 @@ app.set('trust proxy', 1);
 // =========================================================================
 const PORT = process.env.PORT || 3000;
 const DATABASE_URL = process.env.DATABASE_URL || '';
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin').trim().toLowerCase();
 const ADMIN_PASSWORD_HASH = process.env.ADMIN_PASSWORD_HASH || '';
 const SESSION_SECRET = process.env.SESSION_SECRET || '';
-const EMAIL_SERVICE_API_KEY = process.env.EMAIL_SERVICE_API_KEY || '';
-const EMAIL_FROM = process.env.EMAIL_FROM || 'Rumila Stock <onboarding@resend.dev>';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map(s => s.trim())
@@ -31,9 +29,6 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
 const IS_PROD = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
 const SESSION_COOKIE = 'rs_session';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
-const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
-const OTP_COOLDOWN_MS = 60 * 1000; // 60 seconds
-const OTP_MAX_ATTEMPTS = 5;
 
 // =========================================================================
 // Middleware: CORS (with credentials for HttpOnly cookie across Netlify/Render)
@@ -90,14 +85,11 @@ async function initDatabase() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    CREATE TABLE IF NOT EXISTS otp_challenges (
-      id TEXT PRIMARY KEY,
-      email TEXT NOT NULL,
-      otp_hash TEXT NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0,
-      used BOOLEAN NOT NULL DEFAULT FALSE,
-      expires_at TIMESTAMPTZ NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    CREATE TABLE IF NOT EXISTS admin_credentials (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      username TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
     CREATE TABLE IF NOT EXISTS admin_sessions (
@@ -110,67 +102,45 @@ async function initDatabase() {
     );
   `);
 
+  // Seed default credentials from Environment Variables only if table is empty
+  if (ADMIN_PASSWORD_HASH) {
+    await pool.query(
+      `INSERT INTO admin_credentials (id, username, password_hash)
+       VALUES (1, $1, $2)
+       ON CONFLICT (id) DO NOTHING`,
+      [ADMIN_EMAIL, ADMIN_PASSWORD_HASH]
+    );
+  }
+
   console.log('Database tables verified/ready.');
 }
 
+async function getAdminCredentials() {
+  if (!pool) return null;
+  const { rows } = await pool.query('SELECT username, password_hash FROM admin_credentials WHERE id = 1');
+  if (rows.length) {
+    return {
+      username: String(rows[0].username).trim().toLowerCase(),
+      passwordHash: String(rows[0].password_hash)
+    };
+  }
+  if (ADMIN_PASSWORD_HASH) {
+    return {
+      username: ADMIN_EMAIL,
+      passwordHash: ADMIN_PASSWORD_HASH
+    };
+  }
+  return null;
+}
+
 // =========================================================================
-// Crypto & Email Helpers
+// Crypto & Cookie Helpers
 // =========================================================================
 function hashSecret(value) {
   return crypto
     .createHmac('sha256', SESSION_SECRET || 'fallback-dev-only-key')
     .update(String(value))
     .digest('hex');
-}
-
-function safeEqualHex(a, b) {
-  try {
-    const ba = Buffer.from(String(a), 'hex');
-    const bb = Buffer.from(String(b), 'hex');
-    if (ba.length !== bb.length) return false;
-    return crypto.timingSafeEqual(ba, bb);
-  } catch {
-    return false;
-  }
-}
-
-function generateSixDigitOtp() {
-  return String(crypto.randomInt(100000, 1000000));
-}
-
-async function sendOtpEmail(toEmail, otpCode) {
-  if (!EMAIL_SERVICE_API_KEY) {
-    throw new Error('EMAIL_SERVICE_API_KEY is not configured on the server.');
-  }
-
-  const resp = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${EMAIL_SERVICE_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      from: EMAIL_FROM,
-      to: [toEmail],
-      subject: 'Rumila Stock — Admin Login OTP Code',
-      html: `
-        <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e5e7eb;border-radius:12px;">
-          <h2 style="margin:0 0 12px;color:#111827;">Rumila Stock Admin Verification</h2>
-          <p style="color:#374151;font-size:15px;">Your one-time verification code (OTP) is:</p>
-          <div style="font-size:32px;font-weight:800;letter-spacing:8px;padding:14px;background:#f3f4f6;border-radius:8px;text-align:center;color:#111827;margin:16px 0;">
-            ${otpCode}
-          </div>
-          <p style="color:#6b7280;font-size:13px;">This code expires in <strong>5 minutes</strong> and can only be used once. If you did not attempt to log in, please ignore this email and change your admin password.</p>
-        </div>
-      `
-    })
-  });
-
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    console.error('Email provider error status:', resp.status, errText);
-    throw new Error('Failed to send OTP email.');
-  }
 }
 
 function setSessionCookie(res, rawToken) {
@@ -220,18 +190,10 @@ function mapArticleRow(row) {
 // =========================================================================
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many login attempts. Please try again later.' }
-});
-
-const otpVerifyLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
   max: 15,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many OTP verification attempts. Please try again later.' }
+  message: { error: 'Too many login attempts. Please try again later.' }
 });
 
 // =========================================================================
@@ -262,11 +224,10 @@ async function requireOwner(req, res, next) {
       return res.status(401).json({ error: 'Session expired. Please log in again.' });
     }
 
-    if (sess.role !== 'owner' || !ADMIN_EMAIL || sess.email.toLowerCase() !== ADMIN_EMAIL) {
+    if (sess.role !== 'owner') {
       return res.status(403).json({ error: 'Owner authorization required.' });
     }
 
-    // Verify CSRF token for state-changing requests
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
       const csrfHeader = req.get('X-CSRF-Token') || '';
       if (!csrfHeader || csrfHeader !== sess.csrf_token) {
@@ -290,129 +251,39 @@ app.get('/', (req, res) => {
     service: 'Rumila Stock / Lumina Video Server',
     status: 'running',
     databaseConnected: Boolean(pool),
-    authConfigured: Boolean(ADMIN_EMAIL && ADMIN_PASSWORD_HASH && SESSION_SECRET)
+    authMode: 'username_password_db',
+    authConfigured: Boolean(SESSION_SECRET && (ADMIN_PASSWORD_HASH || pool))
   });
 });
 
 // =========================================================================
-// Authentication Endpoints (Step 1: Password -> Step 2: Email OTP)
+// Authentication Endpoints (Direct User ID / Username + Password)
 // =========================================================================
 app.post('/api/auth/login', loginLimiter, requireDb, async (req, res) => {
   try {
-    if (!ADMIN_EMAIL || !ADMIN_PASSWORD_HASH || !SESSION_SECRET) {
-      return res.status(500).json({ error: 'Admin authentication environment variables are missing.' });
+    if (!SESSION_SECRET) {
+      return res.status(500).json({ error: 'SESSION_SECRET environment variable is missing.' });
     }
 
-    const email = String(req.body?.email || '').trim().toLowerCase();
+    const creds = await getAdminCredentials();
+    if (!creds) {
+      return res.status(500).json({ error: 'Admin credentials are not configured.' });
+    }
+
+    const username = String(req.body?.username || req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
 
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required.' });
+    if (!username || !password) {
+      return res.status(400).json({ error: 'User ID and password are required.' });
     }
 
-    // Always verify password even if email doesn't match to avoid timing leaks
-    const emailMatches = email === ADMIN_EMAIL;
-    const passwordMatches = await bcrypt.compare(password, ADMIN_PASSWORD_HASH);
+    const userMatches = username === creds.username;
+    const passwordMatches = await bcrypt.compare(password, creds.passwordHash);
 
-    if (!emailMatches || !passwordMatches) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
+    if (!userMatches || !passwordMatches) {
+      return res.status(401).json({ error: 'Invalid User ID or password.' });
     }
 
-    // Check 60-second resend cooldown
-    const recent = await pool.query(
-      'SELECT created_at FROM otp_challenges WHERE email = $1 ORDER BY created_at DESC LIMIT 1',
-      [ADMIN_EMAIL]
-    );
-    if (recent.rows.length) {
-      const elapsed = Date.now() - new Date(recent.rows[0].created_at).getTime();
-      if (elapsed < OTP_COOLDOWN_MS) {
-        const waitSec = Math.ceil((OTP_COOLDOWN_MS - elapsed) / 1000);
-        return res.status(429).json({
-          error: `Please wait ${waitSec} seconds before requesting a new OTP.`,
-          retryAfter: waitSec
-        });
-      }
-    }
-
-    // Invalidate all previous OTPs for this owner
-    await pool.query('UPDATE otp_challenges SET used = TRUE WHERE email = $1 AND used = FALSE', [ADMIN_EMAIL]);
-
-    const challengeId = crypto.randomBytes(24).toString('hex');
-    const otpCode = generateSixDigitOtp();
-    const otpHash = hashSecret(`${challengeId}:${otpCode}`);
-    const expiresAt = new Date(Date.now() + OTP_TTL_MS);
-
-    await pool.query(
-      'INSERT INTO otp_challenges (id, email, otp_hash, expires_at) VALUES ($1, $2, $3, $4)',
-      [challengeId, ADMIN_EMAIL, otpHash, expiresAt]
-    );
-
-    await sendOtpEmail(ADMIN_EMAIL, otpCode);
-
-    return res.json({
-      otpRequired: true,
-      challengeId,
-      cooldownSeconds: 60,
-      message: 'Verification OTP sent to the owner email.'
-    });
-  } catch (err) {
-    console.error('Login error:', err.message);
-    return res.status(500).json({ error: 'Could not complete login step.' });
-  }
-});
-
-app.post('/api/auth/verify-otp', otpVerifyLimiter, requireDb, async (req, res) => {
-  try {
-    const challengeId = String(req.body?.challengeId || '').trim();
-    const otp = String(req.body?.otp || '').trim();
-
-    if (!challengeId || !/^\d{6}$/.test(otp)) {
-      return res.status(400).json({ error: 'Valid challenge ID and 6-digit OTP are required.' });
-    }
-
-    const { rows } = await pool.query(
-      'SELECT * FROM otp_challenges WHERE id = $1',
-      [challengeId]
-    );
-
-    if (!rows.length) {
-      return res.status(400).json({ error: 'Invalid or expired OTP challenge.' });
-    }
-
-    const challenge = rows[0];
-    if (challenge.used) {
-      return res.status(400).json({ error: 'This OTP has already been used.' });
-    }
-    if (new Date(challenge.expires_at).getTime() <= Date.now()) {
-      await pool.query('UPDATE otp_challenges SET used = TRUE WHERE id = $1', [challengeId]);
-      return res.status(400).json({ error: 'OTP has expired. Please log in again.' });
-    }
-    if (challenge.attempts >= OTP_MAX_ATTEMPTS) {
-      await pool.query('UPDATE otp_challenges SET used = TRUE WHERE id = $1', [challengeId]);
-      return res.status(429).json({ error: 'Maximum OTP attempts exceeded. Please request a new OTP.' });
-    }
-
-    const candidateHash = hashSecret(`${challengeId}:${otp}`);
-    const ok = safeEqualHex(candidateHash, challenge.otp_hash);
-
-    if (!ok) {
-      const nextAttempts = challenge.attempts + 1;
-      await pool.query(
-        'UPDATE otp_challenges SET attempts = $1, used = $2 WHERE id = $3',
-        [nextAttempts, nextAttempts >= OTP_MAX_ATTEMPTS, challengeId]
-      );
-      const remaining = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
-      return res.status(401).json({
-        error: remaining > 0
-          ? `Incorrect OTP. ${remaining} attempt(s) remaining.`
-          : 'Maximum OTP attempts exceeded. Please log in again.'
-      });
-    }
-
-    // Mark OTP as used (single-use)
-    await pool.query('UPDATE otp_challenges SET used = TRUE WHERE id = $1', [challengeId]);
-
-    // Create fresh server-side session (prevents session fixation)
     const rawSessionToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = hashSecret(rawSessionToken);
     const csrfToken = crypto.randomBytes(24).toString('hex');
@@ -420,7 +291,7 @@ app.post('/api/auth/verify-otp', otpVerifyLimiter, requireDb, async (req, res) =
 
     await pool.query(
       'INSERT INTO admin_sessions (token_hash, email, role, csrf_token, expires_at) VALUES ($1, $2, $3, $4, $5)',
-      [tokenHash, ADMIN_EMAIL, 'owner', csrfToken, expiresAt]
+      [tokenHash, creds.username, 'owner', csrfToken, expiresAt]
     );
 
     setSessionCookie(res, rawSessionToken);
@@ -428,12 +299,71 @@ app.post('/api/auth/verify-otp', otpVerifyLimiter, requireDb, async (req, res) =
     return res.json({
       authenticated: true,
       role: 'owner',
-      email: ADMIN_EMAIL,
+      username: creds.username,
       csrfToken
     });
   } catch (err) {
-    console.error('OTP verify error:', err.message);
-    return res.status(500).json({ error: 'OTP verification failed.' });
+    console.error('Login error:', err.message);
+    return res.status(500).json({ error: 'Could not complete login.' });
+  }
+});
+
+// Change User ID & Password from inside Admin Panel (Saved permanently in PostgreSQL)
+app.put('/api/auth/credentials', requireOwner, async (req, res) => {
+  try {
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newUsername = String(req.body?.newUsername || '').trim().toLowerCase();
+    const newPassword = String(req.body?.newPassword || '');
+
+    if (!currentPassword) {
+      return res.status(400).json({ error: 'Current password is required.' });
+    }
+
+    const creds = await getAdminCredentials();
+    if (!creds) {
+      return res.status(500).json({ error: 'Admin credentials not found.' });
+    }
+
+    const ok = await bcrypt.compare(currentPassword, creds.passwordHash);
+    if (!ok) {
+      return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
+
+    const finalUsername = newUsername || creds.username;
+    if (finalUsername.length < 3) {
+      return res.status(400).json({ error: 'User ID must be at least 3 characters.' });
+    }
+
+    let finalHash = creds.passwordHash;
+    if (newPassword) {
+      if (newPassword.length < 6) {
+        return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+      }
+      finalHash = await bcrypt.hash(newPassword, 12);
+    }
+
+    await pool.query(
+      `INSERT INTO admin_credentials (id, username, password_hash, updated_at)
+       VALUES (1, $1, $2, NOW())
+       ON CONFLICT (id)
+       DO UPDATE SET username = EXCLUDED.username, password_hash = EXCLUDED.password_hash, updated_at = NOW()`,
+      [finalUsername, finalHash]
+    );
+
+    // Update current session username
+    await pool.query(
+      'UPDATE admin_sessions SET email = $1 WHERE token_hash = $2',
+      [finalUsername, req.adminSession.tokenHash]
+    );
+
+    return res.json({
+      updated: true,
+      username: finalUsername,
+      message: 'User ID and password updated permanently in database!'
+    });
+  } catch (err) {
+    console.error('Update credentials error:', err.message);
+    return res.status(500).json({ error: 'Failed to update credentials.' });
   }
 });
 
@@ -456,7 +386,7 @@ app.get('/api/auth/me', requireDb, async (req, res) => {
     return res.json({
       authenticated: true,
       role: rows[0].role,
-      email: rows[0].email,
+      username: rows[0].email,
       csrfToken: rows[0].csrf_token
     });
   } catch {
@@ -480,8 +410,6 @@ app.post('/api/auth/logout', requireDb, async (req, res) => {
 // =========================================================================
 // Permanent Article Persistence APIs
 // =========================================================================
-
-// Public: fetch only published articles
 app.get('/api/articles', requireDb, async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -494,7 +422,6 @@ app.get('/api/articles', requireDb, async (req, res) => {
   }
 });
 
-// Owner-only: fetch both published articles and private drafts
 app.get('/api/admin/articles', requireOwner, async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -507,7 +434,6 @@ app.get('/api/admin/articles', requireOwner, async (req, res) => {
   }
 });
 
-// Owner-only: create article or draft (with duplicate prevention)
 app.post('/api/articles', requireOwner, async (req, res) => {
   try {
     const body = req.body || {};
@@ -550,7 +476,6 @@ app.post('/api/articles', requireOwner, async (req, res) => {
   }
 });
 
-// Owner-only: update existing article or draft
 app.put('/api/articles/:id', requireOwner, async (req, res) => {
   try {
     const id = String(req.params.id);
@@ -587,7 +512,6 @@ app.put('/api/articles/:id', requireOwner, async (req, res) => {
   }
 });
 
-// Owner-only: delete article or draft
 app.delete('/api/articles/:id', requireOwner, async (req, res) => {
   try {
     const id = String(req.params.id);
